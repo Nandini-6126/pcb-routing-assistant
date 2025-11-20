@@ -1,0 +1,226 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>AI PCB Routing Co-Pilot (Professional)</title>
+    <script src="https://cdn.tailwindcss.com"></script>
+    <script src="https://unpkg.com/lucide@latest/dist/umd/lucide.js"></script>
+    <style>
+        body { font-family: 'Inter', sans-serif; background-color: #f3f4f6; }
+        .terminal-log {
+            background-color: #111827; color: #10b981; font-family: 'Courier New', Courier, monospace;
+            padding: 1rem; border-radius: 0.5rem; height: 150px; overflow-y: auto; font-size: 0.8rem;
+            border: 1px solid #374151;
+        }
+        canvas { background-color: #1f2937; border-radius: 0.5rem; width: 100%; height: 100%; }
+    </style>
+</head>
+<body>
+    <div id="root"></div>
+    <script>
+        const API_URL = 'http://127.0.0.1:8000';
+        const WS_URL = 'ws://127.0.0.1:8000/ws/route';
+
+        // --- STATE ---
+        const state = {
+            boardContent: null,
+            meta: null,
+            rules: { trace_width_mm: 0.25, clearance_mm: 0.15, via_cost_factor: 10, layer_change_penalty: 5 },
+            logs: ["[System] Ready."],
+            routes: [], // Segments to draw
+            result: null
+        };
+
+        // --- APP RENDERER ---
+        function render() {
+            const root = document.getElementById('root');
+            
+            // Header
+            const header = `
+                <div class="bg-white shadow-sm border-b border-gray-200 p-4 flex justify-between items-center">
+                    <h1 class="text-xl font-bold text-indigo-600 flex items-center">
+                        <i data-lucide="cpu" class="mr-2"></i> AI PCB Routing Co-Pilot
+                    </h1>
+                    <span class="text-xs text-gray-500 bg-gray-100 px-2 py-1 rounded">v2.0 Pro</span>
+                </div>`;
+
+            // Main Grid
+            const main = `
+                <div class="max-w-7xl mx-auto p-6 grid grid-cols-1 lg:grid-cols-3 gap-6">
+                    
+                    <!-- LEFT COL: Controls -->
+                    <div class="space-y-6">
+                        
+                        <!-- 1. File Upload -->
+                        <div class="bg-white p-5 rounded-lg shadow-sm border border-gray-200">
+                            <h2 class="font-semibold text-gray-700 mb-3 border-b pb-2">1. Board Input</h2>
+                            <input type="file" id="fileInput" class="block w-full text-sm text-gray-500 file:mr-4 file:py-2 file:px-4 file:rounded-full file:border-0 file:text-sm file:font-semibold file:bg-indigo-50 file:text-indigo-700 hover:file:bg-indigo-100"/>
+                            ${state.meta ? `<div class="mt-2 text-xs text-green-600">Loaded: ${state.meta.footprint_count} footprints, ${state.meta.nets_count} nets</div>` : ''}
+                        </div>
+
+                        <!-- 2. Rules -->
+                        <div class="bg-white p-5 rounded-lg shadow-sm border border-gray-200">
+                            <h2 class="font-semibold text-gray-700 mb-3 border-b pb-2">2. Routing Rules</h2>
+                            <div class="grid grid-cols-2 gap-4 mb-4">
+                                <div><label class="text-xs font-bold text-gray-500">Trace Width</label><input type="number" value="${state.rules.trace_width_mm}" onchange="updateRule('trace_width_mm', this.value)" class="w-full border rounded p-1"></div>
+                                <div><label class="text-xs font-bold text-gray-500">Clearance</label><input type="number" value="${state.rules.clearance_mm}" onchange="updateRule('clearance_mm', this.value)" class="w-full border rounded p-1"></div>
+                            </div>
+                            <button onclick="startRouting()" ${!state.meta ? 'disabled' : ''} class="w-full bg-indigo-600 text-white py-2 rounded hover:bg-indigo-700 disabled:opacity-50 transition">
+                                Start Real-Time Router
+                            </button>
+                        </div>
+
+                        <!-- 3. Logs -->
+                        <div class="bg-white p-5 rounded-lg shadow-sm border border-gray-200">
+                            <h2 class="font-semibold text-gray-700 mb-2">System Log</h2>
+                            <div class="terminal-log" id="log-window">
+                                ${state.logs.map(l => `<div>${l}</div>`).join('')}
+                            </div>
+                        </div>
+                    </div>
+
+                    <!-- RIGHT COL: Visualization -->
+                    <div class="lg:col-span-2 space-y-6">
+                        <div class="bg-white p-1 rounded-lg shadow-sm border border-gray-200 h-96 relative">
+                            <canvas id="routingCanvas"></canvas>
+                        </div>
+                        
+                        <!-- Stats -->
+                        ${state.result ? `
+                        <div class="grid grid-cols-3 gap-4">
+                            <div class="bg-white p-4 rounded shadow border-l-4 border-indigo-500">
+                                <div class="text-gray-500 text-xs">Segments</div>
+                                <div class="text-2xl font-bold">${state.result.segments_count}</div>
+                            </div>
+                            <div class="bg-white p-4 rounded shadow border-l-4 border-emerald-500">
+                                <div class="text-gray-500 text-xs">Total Length</div>
+                                <div class="text-2xl font-bold">${state.result.total_trace_length_mm} mm</div>
+                            </div>
+                            <div class="bg-white p-4 rounded shadow border-l-4 border-red-500">
+                                <div class="text-gray-500 text-xs">Vias</div>
+                                <div class="text-2xl font-bold">${state.result.via_count}</div>
+                            </div>
+                        </div>` : ''}
+                    </div>
+                </div>`;
+
+            root.innerHTML = header + main;
+            lucide.createIcons();
+            
+            // Auto-scroll logs
+            const logWin = document.getElementById('log-window');
+            if(logWin) logWin.scrollTop = logWin.scrollHeight;
+
+            drawCanvas();
+            
+            // Re-attach listener (since innerHTML destroys them)
+            document.getElementById('fileInput').addEventListener('change', handleUpload);
+        }
+
+        // --- LOGIC ---
+
+        function updateRule(key, val) { state.rules[key] = parseFloat(val); }
+        function log(msg) { state.logs.push(`> ${msg}`); render(); }
+
+        async function handleUpload(e) {
+            const file = e.target.files[0];
+            if (!file) return;
+            log(`Reading ${file.name}...`);
+            const text = await file.text();
+            state.boardContent = text;
+            
+            // Call Parse API
+            try {
+                const res = await fetch(`${API_URL}/api/parse`, {
+                    method: 'POST', body: text, headers: {'Content-Type': 'text/plain'}
+                });
+                if(!res.ok) throw new Error('Parse failed');
+                state.meta = await res.json();
+                log(`Parsed successfully. ${state.meta.nets_count} nets detected.`);
+            } catch(err) {
+                log(`Error: ${err.message}`);
+            }
+            render();
+        }
+
+        function startRouting() {
+            if(!state.boardContent) return;
+            log("Initializing WebSocket connection...");
+            
+            const ws = new WebSocket(WS_URL);
+            
+            ws.onopen = () => {
+                log("Connected to Router Engine.");
+                ws.send(JSON.stringify({
+                    rules: state.rules,
+                    file_content: state.boardContent
+                }));
+            };
+
+            ws.onmessage = (evt) => {
+                const msg = JSON.parse(evt.data);
+                if (msg.type === 'status') log(msg.message);
+                if (msg.type === 'progress') log(`[${msg.percent}%] ${msg.message}`);
+                if (msg.type === 'error') log(`ERR: ${msg.message}`);
+                if (msg.type === 'result') {
+                    state.result = msg.summary;
+                    state.routes = msg.routes;
+                    log("Routing Complete.");
+                    ws.close();
+                    render();
+                }
+            };
+            
+            ws.onclose = () => log("Connection closed.");
+        }
+
+        function drawCanvas() {
+            const cvs = document.getElementById('routingCanvas');
+            if (!cvs || !state.meta) return;
+            // Resize logic
+            const parent = cvs.parentElement;
+            cvs.width = parent.clientWidth;
+            cvs.height = parent.clientHeight;
+            const ctx = cvs.getContext('2d');
+
+            // Background
+            ctx.fillStyle = '#111827';
+            ctx.fillRect(0, 0, cvs.width, cvs.height);
+
+            // Scale to fit
+            const dim = state.meta.max_dimensions_mm;
+            // Handle potential zero dimensions
+            if (dim[0] === 0 || dim[1] === 0) return;
+            
+            const scale = Math.min(cvs.width / dim[0], cvs.height / dim[1]) * 0.9;
+            
+            ctx.save();
+            ctx.translate(20, 20); // Margin
+            
+            // Border
+            ctx.strokeStyle = '#374151';
+            ctx.lineWidth = 2;
+            ctx.strokeRect(0, 0, dim[0]*scale, dim[1]*scale);
+
+            // Draw Routes
+            if (state.routes) {
+                state.routes.forEach(net => {
+                    ctx.beginPath();
+                    ctx.strokeStyle = `hsl(${net.net_id * 137 % 360}, 70%, 50%)`; // Random-ish color
+                    ctx.lineWidth = 2;
+                    net.segments.forEach(seg => {
+                        ctx.moveTo(seg.start[0] * scale, seg.start[1] * scale);
+                        ctx.lineTo(seg.end[0] * scale, seg.end[1] * scale);
+                    });
+                    ctx.stroke();
+                });
+            }
+            ctx.restore();
+        }
+
+        // Boot
+        window.onload = render;
+    </script>
+</body>
+</html>
